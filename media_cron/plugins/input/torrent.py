@@ -24,6 +24,8 @@ class TorrentInputPlugin(InputPlugin):
         target_identifier: str | None = None,
         verifier: TransferVerifier | None = None,
         transfer_executor: FileTransferExecutor | None = None,
+        deconfliction_manager: object | None = None,
+        harvester_instance_ids: list[str] | None = None,
     ):
         self.config = config or TorrentClientConfig()
         if client:
@@ -35,6 +37,9 @@ class TorrentInputPlugin(InputPlugin):
         self.transfer_executor = (
             transfer_executor if transfer_executor is not None else FileTransferExecutor()
         )
+        self.deconfliction_manager = deconfliction_manager
+        self.harvester_instance_ids = list(harvester_instance_ids or [])
+        self.torrents_skipped_deconfliction: int = 0
         self.processed_torrents: list[TorrentItem] = []
 
     @property
@@ -45,6 +50,16 @@ class TorrentInputPlugin(InputPlugin):
         self, source_path: Path, staging_path: Path, dry_run: bool = False
     ) -> Iterable[DiscoveredItem]:
         """Discovers eligible completed torrents and stages copies of their payloads."""
+        if (
+            self.deconfliction_manager is not None
+            and hasattr(self.deconfliction_manager, "should_skip_all_torrents")
+            and self.deconfliction_manager.should_skip_all_torrents(self.harvester_instance_ids)
+        ):
+            logger.warning(
+                "Skipping standalone torrent ingestion due to Media-Harvester fail-closed deconfliction."
+            )
+            return
+
         if not self.client.test_connection():
             logger.error("Torrent client connection test failed. Skipping torrent ingestion.")
             return
@@ -64,6 +79,20 @@ class TorrentInputPlugin(InputPlugin):
         logger.info("Found %d eligible completed torrent(s) in client.", len(torrents))
 
         for torrent in torrents:
+            if (
+                self.deconfliction_manager is not None
+                and hasattr(self.deconfliction_manager, "should_skip_torrent")
+                and self.deconfliction_manager.should_skip_torrent(torrent)
+            ):
+                logger.info(
+                    "Skipping Harvester-managed torrent '%s' (hash=%s, category=%s) for deconfliction",
+                    torrent.name,
+                    torrent.info_hash,
+                    torrent.category,
+                )
+                self.torrents_skipped_deconfliction += 1
+                continue
+
             seeding_cfg = self.config.seeding
             if seeding_cfg.completion_tag and seeding_cfg.completion_tag in torrent.tags:
                 logger.debug(

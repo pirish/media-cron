@@ -18,11 +18,31 @@ class DirectoryScannerInput(InputPlugin):
         self,
         verifier: TransferVerifier | None = None,
         transfer_executor: FileTransferExecutor | None = None,
+        excluded_dirs: list[Path] | None = None,
     ) -> None:
         self.verifier = verifier if verifier is not None else TransferVerifier()
         self.transfer_executor = (
             transfer_executor if transfer_executor is not None else FileTransferExecutor()
         )
+        self.excluded_dirs: list[Path] = [Path(d).resolve() for d in (excluded_dirs or [])]
+
+    def _is_excluded(self, file_path: Path, source_root: Path) -> bool:
+        try:
+            rel_parts = file_path.relative_to(source_root).parts
+            if any(part.startswith(".") for part in rel_parts):
+                return True
+        except ValueError:
+            if file_path.name.startswith("."):
+                return True
+        if self.excluded_dirs:
+            resolved = file_path.resolve()
+            for ex_dir in self.excluded_dirs:
+                try:
+                    resolved.relative_to(ex_dir)
+                    return True
+                except ValueError:
+                    continue
+        return False
 
     @property
     def plugin_name(self) -> str:
@@ -37,10 +57,10 @@ class DirectoryScannerInput(InputPlugin):
         if not source_path.exists():
             return
 
-        # Gather files
+        # Gather files (skipping dot-prefixed files/dirs and explicitly excluded dirs)
         entries = []
         for p in source_path.rglob("*"):
-            if p.is_file() and not p.name.startswith("."):
+            if p.is_file() and not self._is_excluded(p, source_path):
                 entries.append(p)
 
         is_same_location = source_path.resolve() == staging_path.resolve()

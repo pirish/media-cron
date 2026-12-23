@@ -4,9 +4,9 @@ from typing import Any
 
 # Regex patterns matching key-value pairs, URL basic auth, and Authorization headers
 PATTERNS = [
-    # Key-value: password=xyz, token: 'xyz', "api_key": "xyz", pass = plaintext
+    # Key-value: password=xyz, token: 'xyz', "api_key": "xyz", X-Api-Key: xyz, webhook_secret=xyz
     re.compile(
-        r"""(?i)(['"]?)\b(password|token|secret|api[_-]?key|auth|pass)\b\1(\s*[:=]\s*)(['"]?)([^'"\s,;&]+)\4"""
+        r"""(?i)(['"]?)\b(password|token|secret|webhook[_-]?secret|x[_-]?api[_-]?key|x[_-]?harvester[_-]?signature|api[_-]?key|auth|pass)\b\1(\s*[:=]\s*)(['"]?)([^'"\s,;&]+)\4"""
     ),
     # URL basic auth: http://user:pass@host
     re.compile(r"(https?://[^:\s]+:)([^@\s]+)(@)"),
@@ -42,7 +42,15 @@ class SensitiveDataFilter(logging.Filter):
             for k, v in arg.items():
                 if any(
                     pat in str(k).lower()
-                    for pat in ["password", "token", "secret", "key", "pass", "auth"]
+                    for pat in [
+                        "password",
+                        "token",
+                        "secret",
+                        "key",
+                        "pass",
+                        "auth",
+                        "signature",
+                    ]
                 ):
                     new_dict[k] = "***REDACTED***"
                 else:

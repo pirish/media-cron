@@ -59,21 +59,60 @@ class Pipeline:
         target_torrent_identifier: str | None = None,
         verifier: TransferVerifier | None = None,
         transfer_executor: FileTransferExecutor | None = None,
+        harvester_only: bool = False,
+        harvester_coordinator: object | None = None,
     ) -> None:
         self.config = config
         self.registry = registry or default_registry
         self.target_torrent_identifier = target_torrent_identifier
+        self.harvester_only = harvester_only
         self.verifier = verifier if verifier is not None else TransferVerifier()
         self.transfer_executor = (
             transfer_executor
             if transfer_executor is not None
             else FileTransferExecutor(getattr(config, "transfer", None) or TransferConfig())
         )
+        self.harvester_coordinator = harvester_coordinator
+        if (
+            self.harvester_coordinator is None
+            and getattr(config, "harvester", None)
+            and config.harvester.enabled
+        ):
+            from media_cron.harvester.coordinator import HarvesterCoordinator
+
+            self.harvester_coordinator = HarvesterCoordinator(
+                config=config,
+                verifier=self.verifier,
+                transfer_executor=self.transfer_executor,
+            )
+
+        excluded_dirs: list[Path] = []
+        if getattr(config, "harvester", None) and config.harvester.enabled:
+            excluded_dirs.append(
+                config.harvester.adhoc_handoff.resolve_handoff_dir(config.paths.staging_dir)
+            )
+        self._excluded_scan_dirs = excluded_dirs
+        self._planned_assets: dict[uuid.UUID, MediaAsset] = {}
+
+        deconf_mgr = (
+            self.harvester_coordinator.deconfliction
+            if self.harvester_coordinator is not None
+            else None
+        )
+        inst_ids = (
+            [i.id for i in config.harvester.instances]
+            if getattr(config, "harvester", None) and config.harvester.enabled
+            else []
+        )
+
         self.route_resolver = RouteResolver()
         self.routing_engine = MediaRoutingEngine(
             self.config,
             verifier=self.verifier,
             transfer_executor=self.transfer_executor,
+            deconfliction_manager=deconf_mgr,
+            harvester_instance_ids=inst_ids,
+            excluded_dirs=self._excluded_scan_dirs,
         )
         self.resolved_routes = self.route_resolver.resolve_all_routes(self.config)
 
@@ -112,6 +151,16 @@ class Pipeline:
     def _get_input_plugins(self) -> tuple[list[InputPlugin], TorrentInputPlugin | None]:
         plugins: list[InputPlugin] = []
         torrent_plugin: TorrentInputPlugin | None = None
+        deconf_mgr = (
+            self.harvester_coordinator.deconfliction
+            if self.harvester_coordinator is not None
+            else None
+        )
+        inst_ids = (
+            [i.id for i in self.config.harvester.instances]
+            if getattr(self.config, "harvester", None) and self.config.harvester.enabled
+            else []
+        )
 
         if self.config.active_torrent_client:
             client_cfg = self.config.torrent_clients.get(
@@ -124,6 +173,8 @@ class Pipeline:
                 target_identifier=self.target_torrent_identifier,
                 verifier=self.verifier,
                 transfer_executor=self.transfer_executor,
+                deconfliction_manager=deconf_mgr,
+                harvester_instance_ids=inst_ids,
             )
             plugins.append(torrent_plugin)
 
@@ -133,6 +184,8 @@ class Pipeline:
                 dir_plugin.verifier = self.verifier
             if hasattr(dir_plugin, "transfer_executor"):
                 dir_plugin.transfer_executor = self.transfer_executor
+            if hasattr(dir_plugin, "excluded_dirs"):
+                dir_plugin.excluded_dirs = [Path(d).resolve() for d in self._excluded_scan_dirs]
             if self.config.hybrid_ingest:
                 plugins.insert(0, dir_plugin)
             else:
@@ -324,6 +377,7 @@ class Pipeline:
             scanner = DirectoryScannerInput(
                 verifier=self.verifier,
                 transfer_executor=self.transfer_executor,
+                excluded_dirs=self._excluded_scan_dirs,
             )
             for item in scanner.discover(staging_path, staging_path, dry_run=True):
                 resolved = item.source_path.resolve()
@@ -602,17 +656,17 @@ class Pipeline:
                             route_transfer_override = route.destination_endpoint.transfer
 
                     dest_path = self._resolve_destination_path(asset)
-                    plans.append(
-                        OperationPlan(
-                            op_type=OperationType.ORGANIZE,
-                            transfer_mode=target_mode,
-                            source_path=asset.path,
-                            destination_path=dest_path,
-                            reason=f"Identified as {asset.category.value}: '{asset.clean_title}'",
-                            dry_run=True,
-                            transfer_config_override=route_transfer_override,
-                        )
+                    org_plan = OperationPlan(
+                        op_type=OperationType.ORGANIZE,
+                        transfer_mode=target_mode,
+                        source_path=asset.path,
+                        destination_path=dest_path,
+                        reason=f"Identified as {asset.category.value}: '{asset.clean_title}'",
+                        dry_run=True,
+                        transfer_config_override=route_transfer_override,
                     )
+                    self._planned_assets[org_plan.plan_id] = asset
+                    plans.append(org_plan)
 
                     # Plan associated subtitles
                     for sub in asset.subtitle_files:
@@ -919,6 +973,76 @@ class Pipeline:
         staging_dir = self.config.paths.staging_dir
         dest_dir = self.config.paths.destination_dir
 
+        harvester_active = bool(
+            self.harvester_coordinator is not None
+            and getattr(self.config, "harvester", None)
+            and self.config.harvester.enabled
+        )
+
+        # Harvester-only execution mode (--harvester-only or `harvester sync`)
+        if self.harvester_only:
+            if not harvester_active or self.harvester_coordinator is None:
+                return BatchSummary(
+                    batch_id=batch_id,
+                    started_at=started_at,
+                    completed_at=datetime.now(UTC),
+                    dry_run=dry_run,
+                    exit_code=EXIT_CONFIG_ERROR,
+                    errors=["Media-Harvester integration is not enabled or configured."],
+                    routing_summary=self._build_routing_summary([]),
+                )
+            from media_cron.harvester.models import HarvesterProtocolMismatchError
+
+            try:
+                if dry_run:
+                    h_summary, h_errors, _preview = self.harvester_coordinator.sync(dry_run=True)
+                else:
+                    with StagingLock(staging_dir):
+                        h_summary, h_errors, _preview = self.harvester_coordinator.sync(
+                            dry_run=False
+                        )
+                exit_code = (
+                    EXIT_SUCCESS
+                    if not h_errors
+                    and h_summary.instances_unreachable == 0
+                    and h_summary.jobs_failed == 0
+                    else EXIT_PARTIAL_OR_LOCKED
+                )
+                return BatchSummary(
+                    batch_id=batch_id,
+                    started_at=started_at,
+                    completed_at=datetime.now(UTC),
+                    processed_count=h_summary.jobs_completed,
+                    error_count=len(h_errors),
+                    errors=h_errors,
+                    dry_run=dry_run,
+                    exit_code=exit_code,
+                    routing_summary=self._build_routing_summary([]),
+                    recovery_summary=self.verifier.summary,
+                    transfer_summary=self.transfer_executor.get_summary(),
+                    harvester_summary=h_summary,
+                )
+            except HarvesterProtocolMismatchError as e:
+                return BatchSummary(
+                    batch_id=batch_id,
+                    started_at=started_at,
+                    completed_at=datetime.now(UTC),
+                    dry_run=dry_run,
+                    exit_code=EXIT_CONFIG_ERROR,
+                    errors=[str(e)],
+                    routing_summary=self._build_routing_summary([]),
+                )
+            except LockContentionError as e:
+                return BatchSummary(
+                    batch_id=batch_id,
+                    started_at=started_at,
+                    completed_at=datetime.now(UTC),
+                    dry_run=dry_run,
+                    exit_code=EXIT_PARTIAL_OR_LOCKED,
+                    errors=[str(e)],
+                    routing_summary=self._build_routing_summary([]),
+                )
+
         is_video_spool = bool(
             getattr(self.config, "video", None)
             and self.config.video.enabled
@@ -966,6 +1090,24 @@ class Pipeline:
             )
 
         if dry_run:
+            h_summary = None
+            h_errors: list[str] = []
+            if harvester_active and self.harvester_coordinator is not None:
+                from media_cron.harvester.models import HarvesterProtocolMismatchError
+
+                try:
+                    h_summary, h_errors, _preview = self.harvester_coordinator.sync(dry_run=True)
+                except HarvesterProtocolMismatchError as e:
+                    return BatchSummary(
+                        batch_id=batch_id,
+                        started_at=started_at,
+                        completed_at=datetime.now(UTC),
+                        dry_run=True,
+                        exit_code=EXIT_CONFIG_ERROR,
+                        errors=[str(e)],
+                        routing_summary=self._build_routing_summary([]),
+                    )
+
             plans, discovered, torrent_plugin = self.plan(source_dir, staging_dir)
             logger.info("Ingestion scan completed: %d items discovered", len(discovered))
             for p in plans:
@@ -994,8 +1136,19 @@ class Pipeline:
                     "tagged_torrents": 0,
                 }
 
+            if h_summary is not None:
+                skipped_deconf = self.routing_engine.torrents_skipped_deconfliction
+                if torrent_plugin is not None:
+                    skipped_deconf += torrent_plugin.torrents_skipped_deconfliction
+                h_summary.torrents_skipped_deconfliction = skipped_deconf
+
             routing_summary = self._build_routing_summary(
                 plans, results=results, discovered_count=len(discovered)
+            )
+            dry_exit = (
+                EXIT_PARTIAL_OR_LOCKED
+                if (h_summary is not None and h_summary.instances_unreachable > 0)
+                else EXIT_SUCCESS
             )
 
             return BatchSummary(
@@ -1012,12 +1165,13 @@ class Pipeline:
                     ]
                 ),
                 skipped_count=0,
-                error_count=0,
+                error_count=len(h_errors),
+                errors=h_errors,
                 unrecognized_count=self._last_unrecognized_count,
                 review_staged_count=self._last_review_staged_count,
                 operations=results,
                 dry_run=True,
-                exit_code=EXIT_SUCCESS,
+                exit_code=dry_exit,
                 torrent_summary=torrent_summary,
                 audiobook_summary=self._last_audiobook_summary,
                 books_summary=self._last_books_summary,
@@ -1026,11 +1180,43 @@ class Pipeline:
                 routing_summary=routing_summary,
                 recovery_summary=self.verifier.summary,
                 transfer_summary=self.transfer_executor.get_summary(),
+                harvester_summary=h_summary,
             )
 
         # Live Execution: Acquire lockfile in staging_dir
         try:
             with StagingLock(staging_dir):
+                h_summary = None
+                h_errors: list[str] = []
+                handoff_mgr = None
+                suppress_local_rescan = False
+
+                if harvester_active and self.harvester_coordinator is not None:
+                    from media_cron.harvester.handoff import AdhocHandoffManager
+                    from media_cron.harvester.models import HarvesterProtocolMismatchError
+
+                    try:
+                        h_summary, h_errors, _ = self.harvester_coordinator.sync(dry_run=False)
+                    except HarvesterProtocolMismatchError as e:
+                        return BatchSummary(
+                            batch_id=batch_id,
+                            started_at=started_at,
+                            completed_at=datetime.now(UTC),
+                            dry_run=False,
+                            exit_code=EXIT_CONFIG_ERROR,
+                            errors=[str(e)],
+                            routing_summary=self._build_routing_summary([]),
+                        )
+
+                    handoff_mgr = AdhocHandoffManager(
+                        config=self.config,
+                        clients=self.harvester_coordinator.clients,
+                        translators=self.harvester_coordinator.translators,
+                        handshakes=self.harvester_coordinator.handshakes,
+                        outbox=self.harvester_coordinator.outbox,
+                        transfer_executor=self.transfer_executor,
+                    )
+
                 # 1. Ingest into staging
                 input_plugins, torrent_plugin = self._get_input_plugins()
                 staged_items: list[DiscoveredItem] = []
@@ -1137,6 +1323,11 @@ class Pipeline:
                     if plan.op_type == OperationType.QUARANTINE_CORRUPT:
                         error_count += 1
                         errors.append(plan.reason)
+                        if handoff_mgr is not None and h_summary is not None:
+                            if handoff_mgr.escalate_corrupt_item(
+                                source_path=plan.source_path, reason=plan.reason
+                            ):
+                                h_summary.review_events_escalated += 1
                         results.append(
                             OperationResult(
                                 plan=plan,
@@ -1193,7 +1384,7 @@ class Pipeline:
                                             pass
 
                             try:
-                                review_mgr.stage_unrecognized(
+                                staged_manifest = review_mgr.stage_unrecognized(
                                     source_paths=source_paths,
                                     config=self.config,
                                     failure_reasons=[
@@ -1206,6 +1397,14 @@ class Pipeline:
                                     "Staged %d unrecognized item(s) to review directory",
                                     len(source_paths),
                                 )
+                                if handoff_mgr is not None and h_summary is not None:
+                                    if handoff_mgr.escalate_review_item(
+                                        manifest=staged_manifest,
+                                        review_path=self.config.paths.review_dir
+                                        / staged_manifest.item_id,
+                                        source_path=plan.source_path,
+                                    ):
+                                        h_summary.review_events_escalated += 1
                                 review_staged_count += 1
                                 results.append(
                                     OperationResult(
@@ -1227,6 +1426,40 @@ class Pipeline:
                         continue
 
                     plan.dry_run = False
+                    planned_asset = self._planned_assets.get(plan.plan_id)
+
+                    # Ad-hoc staged_for_import handoff intercepts local library placement
+                    if (
+                        plan.op_type == OperationType.ORGANIZE
+                        and planned_asset is not None
+                        and handoff_mgr is not None
+                        and h_summary is not None
+                    ):
+                        from media_cron.harvester.models import AdhocHandoffMode
+
+                        mtype = handoff_mgr.media_type_for_category(planned_asset.category)
+                        eff_mode, eff_inst = handoff_mgr.resolve_mode_and_instance(mtype)
+                        if eff_mode == AdhocHandoffMode.STAGED_FOR_IMPORT and eff_inst is not None:
+                            hf_res = handoff_mgr.handoff_staged_item(
+                                planned_asset,
+                                companion_files=planned_asset.subtitle_files,
+                                dry_run=False,
+                            )
+                            if hf_res.handled:
+                                h_summary.adhoc_items_submitted += 1
+                                if hf_res.media_server_notified:
+                                    suppress_local_rescan = True
+                                    h_summary.media_server_rescans_suppressed += 1
+                                processed_count += 1
+                                results.append(
+                                    OperationResult(
+                                        plan=plan,
+                                        status=OperationStatus.SUCCESS,
+                                        message=f"Handed off to Media-Harvester '{hf_res.instance_id}' ({hf_res.handoff_path})",
+                                    )
+                                )
+                                continue
+
                     logger.info(
                         "Executing %s: %s -> %s",
                         getattr(plan.op_type, "value", plan.op_type),
@@ -1253,6 +1486,20 @@ class Pipeline:
                     if op_result.status == OperationStatus.SUCCESS:
                         if plan.op_type == OperationType.ORGANIZE:
                             processed_count += 1
+                            if (
+                                planned_asset is not None
+                                and handoff_mgr is not None
+                                and h_summary is not None
+                                and plan.destination_path is not None
+                            ):
+                                ao_res = handoff_mgr.notify_already_organized(
+                                    planned_asset, [plan.destination_path], dry_run=False
+                                )
+                                if ao_res.handled:
+                                    h_summary.adhoc_items_submitted += 1
+                                    if ao_res.media_server_notified:
+                                        suppress_local_rescan = True
+                                        h_summary.media_server_rescans_suppressed += 1
                         elif plan.op_type == OperationType.UPGRADE_REPLACE:
                             upgraded_count += 1
                         elif plan.op_type in (OperationType.PURGE_JUNK, OperationType.PURGE_SAMPLE):
@@ -1295,6 +1542,7 @@ class Pipeline:
                         video_cfg.media_server
                         and video_cfg.media_server.enabled
                         and (organized_movies > 0 or organized_episodes > 0)
+                        and not suppress_local_rescan
                     ):
                         try:
                             from media_cron.metadata.media_servers import get_media_server_client
@@ -1387,7 +1635,25 @@ class Pipeline:
                         "tagged_torrents": tagged_count,
                     }
 
-                exit_code = EXIT_SUCCESS if error_count == 0 else EXIT_PARTIAL_OR_LOCKED
+                if h_summary is not None:
+                    skipped_deconf = self.routing_engine.torrents_skipped_deconfliction
+                    if torrent_plugin is not None:
+                        skipped_deconf += torrent_plugin.torrents_skipped_deconfliction
+                    h_summary.torrents_skipped_deconfliction = skipped_deconf
+                    if self.harvester_coordinator is not None:
+                        h_summary.outbox_pending = self.harvester_coordinator.outbox.count()
+                    if h_errors:
+                        errors.extend(h_errors)
+                        error_count += len(h_errors)
+
+                harvester_degraded = bool(
+                    h_summary is not None and h_summary.instances_unreachable > 0
+                )
+                exit_code = (
+                    EXIT_SUCCESS
+                    if error_count == 0 and not harvester_degraded
+                    else EXIT_PARTIAL_OR_LOCKED
+                )
 
                 routing_summary = self._build_routing_summary(
                     plans, results=results, discovered_count=len(staged_items)
@@ -1417,6 +1683,7 @@ class Pipeline:
                     routing_summary=routing_summary,
                     recovery_summary=self.verifier.summary,
                     transfer_summary=self.transfer_executor.get_summary(),
+                    harvester_summary=h_summary,
                 )
         except LockContentionError as e:
             return BatchSummary(

@@ -25,10 +25,17 @@ class MediaRoutingEngine(MediaRoutingEngineProtocol):
         config: "MediaCronConfig | None" = None,
         verifier: object | None = None,
         transfer_executor: object | None = None,
+        deconfliction_manager: object | None = None,
+        harvester_instance_ids: list[str] | None = None,
+        excluded_dirs: list[Path] | None = None,
     ):
         self.config = config
         self.verifier = verifier
         self.transfer_executor = transfer_executor
+        self.deconfliction_manager = deconfliction_manager
+        self.harvester_instance_ids = list(harvester_instance_ids or [])
+        self.excluded_dirs = list(excluded_dirs or [])
+        self.torrents_skipped_deconfliction: int = 0
 
     def discover_route_items(
         self,
@@ -53,6 +60,7 @@ class MediaRoutingEngine(MediaRoutingEngineProtocol):
                     scanner = DirectoryScannerInput(
                         verifier=self.verifier,
                         transfer_executor=self.transfer_executor,
+                        excluded_dirs=self.excluded_dirs,
                     )
                     for item in scanner.discover(src.path, staging_dir, dry_run=dry_run):
                         resolved = item.source_path.resolve()
@@ -63,6 +71,14 @@ class MediaRoutingEngine(MediaRoutingEngineProtocol):
                             yield item
 
             elif src.type == SourceEndpointType.TORRENT:
+                if (
+                    self.deconfliction_manager is not None
+                    and hasattr(self.deconfliction_manager, "should_skip_all_torrents")
+                    and self.deconfliction_manager.should_skip_all_torrents(
+                        self.harvester_instance_ids
+                    )
+                ):
+                    continue
                 client_profile = src.client_profile or (
                     getattr(self.config, "active_torrent_client", None) if self.config else None
                 )
@@ -110,6 +126,13 @@ class MediaRoutingEngine(MediaRoutingEngineProtocol):
                         torrents = res
 
                 for torrent in torrents:
+                    if (
+                        self.deconfliction_manager is not None
+                        and hasattr(self.deconfliction_manager, "should_skip_torrent")
+                        and self.deconfliction_manager.should_skip_torrent(torrent)
+                    ):
+                        self.torrents_skipped_deconfliction += 1
+                        continue
                     if getattr(torrent, "progress", 1.0) < src.min_progress:
                         continue
                     if src.category and getattr(torrent, "category", None) != src.category:

@@ -29,21 +29,33 @@ def test_dockerfile_instruction_flow():
     assert "useradd" in content or "adduser" in content
 
 
+def _get_container_runtime() -> str | None:
+    """Return preferred container CLI runtime (podman first, falling back to docker)."""
+    for runtime in ("podman", "docker"):
+        if shutil.which(runtime) is not None:
+            return runtime
+    return None
+
+
 @pytest.mark.skipif(
-    shutil.which("docker") is None, reason="Docker daemon / CLI not available in environment"
+    _get_container_runtime() is None,
+    reason="Container CLI (podman or docker) not available in environment",
 )
-def test_docker_build_and_run():
-    """Execute live docker build and CLI execution when docker is present."""
+def test_container_build_and_run():
+    """Execute live container build and CLI execution using podman (or docker fallback)."""
+    runtime = _get_container_runtime()
+    assert runtime is not None
+
     build_res = subprocess.run(
-        ["docker", "build", "-t", "media-cron:test", "."],
+        [runtime, "build", "-t", "media-cron:test", "."],
         cwd=ROOT_DIR,
         capture_output=True,
         text=True,
     )
-    assert build_res.returncode == 0, f"Docker build failed:\n{build_res.stderr}"
+    assert build_res.returncode == 0, f"{runtime} build failed:\n{build_res.stderr}"
 
     run_res = subprocess.run(
-        ["docker", "run", "--rm", "media-cron:test", "--help"],
+        [runtime, "run", "--rm", "media-cron:test", "--help"],
         capture_output=True,
         text=True,
     )

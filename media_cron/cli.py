@@ -23,6 +23,7 @@ from media_cron.logging.models import (
 from media_cron.models import (
     EXIT_CONFIG_ERROR,
     EXIT_FATAL_ERROR,
+    EXIT_PARTIAL_OR_LOCKED,
     EXIT_SUCCESS,
     BatchSummary,
 )
@@ -183,6 +184,30 @@ def render_text_summary(summary: BatchSummary) -> str:
             lines.append(
                 f"[{media_name.upper()}] Sources: {rdata.get('source_count')}, Dest: {dest_info}, Mode: {rdata.get('transfer_mode')}, Processed: {rdata.get('processed_count')}, Spooled: {rdata.get('spooled_count')}, Review: {rdata.get('review_staged_count')}"
             )
+    if getattr(summary, "harvester_summary", None):
+        hs = (
+            summary.harvester_summary.to_dict()
+            if hasattr(summary.harvester_summary, "to_dict")
+            else summary.harvester_summary
+        )
+        lines.extend(
+            [
+                "--- Media-Harvester Telemetry ---",
+                f"Instances Contacted:   {hs.get('instances_contacted', 0)}",
+                f"Instances Unreachable: {hs.get('instances_unreachable', 0)}",
+                f"Jobs Claimed:          {hs.get('jobs_claimed', 0)}",
+                f"Jobs Completed:        {hs.get('jobs_completed', 0)}",
+                f"Jobs Failed:           {hs.get('jobs_failed', 0)}",
+                f"Leases Lost:           {hs.get('leases_lost', 0)}",
+                f"Deconfliction Skips:   {hs.get('torrents_skipped_deconfliction', 0)}",
+                f"Ad-Hoc Submitted:      {hs.get('adhoc_items_submitted', 0)}",
+                f"Review Escalations:    {hs.get('review_events_escalated', 0)}",
+                f"Outbox Replayed:       {hs.get('outbox_replayed', 0)}",
+                f"Outbox Pending:        {hs.get('outbox_pending', 0)}",
+                f"Outbox Expired:        {hs.get('outbox_expired', 0)}",
+                f"Rescans Suppressed:    {hs.get('media_server_rescans_suppressed', 0)}",
+            ]
+        )
     lines.append("--- Operations ---")
     for op in summary.operations:
         status_tag = f"[{op.status.value}]"
@@ -435,6 +460,26 @@ def run_command(
         "--transfer-timeout",
         help="Maximum timeout in seconds for external transfer utility commands",
     ),
+    harvester_url: str | None = typer.Option(
+        None,
+        "--harvester-url",
+        help="Override single-instance Media-Harvester base URL",
+    ),
+    harvester_api_key: str | None = typer.Option(
+        None,
+        "--harvester-api-key",
+        help="Override Media-Harvester API key (prefer MEDIA_CRON_HARVESTER_API_KEY env var)",
+    ),
+    no_harvester: bool = typer.Option(
+        False,
+        "--no-harvester",
+        help="Force-disable Media-Harvester integration for this invocation",
+    ),
+    harvester_only: bool = typer.Option(
+        False,
+        "--harvester-only",
+        help="Drain outbox and process delegated Media-Harvester jobs only",
+    ),
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -444,7 +489,15 @@ def run_command(
 ) -> None:
     """Ingest, clean, sanitize, and organize media into destination library."""
     # 1. Load config
-    cfg = MediaCronConfig.load(config_path=config)
+    try:
+        cfg = MediaCronConfig.load(config_path=config)
+    except ValueError as e:
+        msg = f"Configuration Error: {e}"
+        if format.lower() == "json" or json_output:
+            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+        else:
+            typer.echo(msg, err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from None
 
     # Apply logging configuration and CLI overrides
     try:
@@ -630,53 +683,90 @@ def run_command(
             )
         cfg.torrent_clients[cfg.active_torrent_client].seeding.mode = seeding_mode
 
-    # 3. Validate paths
-    has_route_dest = any(
-        getattr(r, "destination", None) is not None
-        and getattr(r.destination, "path", None) is not None
-        for r in [
-            getattr(getattr(cfg, "music", None), "route", None),
-            getattr(getattr(cfg, "audiobook", None), "route", None),
-            getattr(getattr(cfg, "books", None), "route", None),
-            getattr(getattr(cfg, "video", None), "movies_route", None),
-            getattr(getattr(cfg, "video", None), "tv_route", None),
-        ]
-    )
-    if (
-        not cfg.paths.destination_dir
-        and not (cfg.music.enabled and cfg.music.spool_dir)
-        and not (cfg.video.enabled and cfg.video.spool_dir)
-        and not has_route_dest
-    ):
-        msg = "Error: --destination must be specified via CLI or config file."
-        if format.lower() == "json":
-            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
-        else:
-            typer.echo(msg, err=True)
-        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+    # Media-Harvester CLI overrides
+    if no_harvester:
+        cfg.harvester.enabled = False
+    elif harvester_url is not None or harvester_api_key is not None:
+        from media_cron.harvester.models import HarvesterConfigError, HarvesterInstanceConfig
 
-    has_route_source = any(
-        bool(getattr(r, "sources", None))
-        for r in [
-            getattr(getattr(cfg, "music", None), "route", None),
-            getattr(getattr(cfg, "audiobook", None), "route", None),
-            getattr(getattr(cfg, "books", None), "route", None),
-            getattr(getattr(cfg, "video", None), "movies_route", None),
-            getattr(getattr(cfg, "video", None), "tv_route", None),
-        ]
-    )
-    if not cfg.active_torrent_client and not cfg.paths.source_dir and not has_route_source:
-        msg = "Error: Either --source or --torrent-client must be specified."
-        if format.lower() == "json":
-            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
-        else:
-            typer.echo(msg, err=True)
-        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+        try:
+            if not cfg.harvester.instances:
+                cfg.harvester.instances.append(
+                    HarvesterInstanceConfig(
+                        id="default",
+                        url=(harvester_url or "").strip().rstrip("/"),
+                        api_key=harvester_api_key or "",
+                    )
+                )
+            else:
+                if harvester_url is not None:
+                    cfg.harvester.instances[0].url = harvester_url.strip().rstrip("/")
+                if harvester_api_key is not None:
+                    cfg.harvester.instances[0].api_key = harvester_api_key
+            if cfg.harvester.instances[0].url and cfg.harvester.instances[0].api_key:
+                cfg.harvester.enabled = True
+            if cfg.harvester.enabled:
+                cfg.harvester.validate_enabled()
+        except HarvesterConfigError as e:
+            msg = f"Configuration Error: {e}"
+            if format.lower() == "json":
+                typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+            else:
+                typer.echo(msg, err=True)
+            raise typer.Exit(code=EXIT_CONFIG_ERROR) from None
+
+    # 3. Validate paths (not required in --harvester-only mode)
+    if not harvester_only:
+        has_route_dest = any(
+            getattr(r, "destination", None) is not None
+            and getattr(r.destination, "path", None) is not None
+            for r in [
+                getattr(getattr(cfg, "music", None), "route", None),
+                getattr(getattr(cfg, "audiobook", None), "route", None),
+                getattr(getattr(cfg, "books", None), "route", None),
+                getattr(getattr(cfg, "video", None), "movies_route", None),
+                getattr(getattr(cfg, "video", None), "tv_route", None),
+            ]
+        )
+        if (
+            not cfg.paths.destination_dir
+            and not (cfg.music.enabled and cfg.music.spool_dir)
+            and not (cfg.video.enabled and cfg.video.spool_dir)
+            and not has_route_dest
+        ):
+            msg = "Error: --destination must be specified via CLI or config file."
+            if format.lower() == "json":
+                typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+            else:
+                typer.echo(msg, err=True)
+            raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+        has_route_source = any(
+            bool(getattr(r, "sources", None))
+            for r in [
+                getattr(getattr(cfg, "music", None), "route", None),
+                getattr(getattr(cfg, "audiobook", None), "route", None),
+                getattr(getattr(cfg, "books", None), "route", None),
+                getattr(getattr(cfg, "video", None), "movies_route", None),
+                getattr(getattr(cfg, "video", None), "tv_route", None),
+            ]
+        )
+        if not cfg.active_torrent_client and not cfg.paths.source_dir and not has_route_source:
+            msg = "Error: Either --source or --torrent-client must be specified."
+            if format.lower() == "json":
+                typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+            else:
+                typer.echo(msg, err=True)
+            raise typer.Exit(code=EXIT_CONFIG_ERROR)
 
     target_ident = torrent_hash or torrent_name
 
     # 4. Run pipeline
-    pipeline = Pipeline(config=cfg, target_torrent_identifier=target_ident)
+    pipeline = Pipeline(
+        config=cfg,
+        target_torrent_identifier=target_ident,
+        harvester_only=harvester_only,
+    )
     summary = pipeline.run()
 
     # 5. Output
@@ -2237,6 +2327,322 @@ def routes_validate(
 
 
 app.add_typer(routes_app, name="routes")
+
+
+harvester_app = typer.Typer(
+    name="harvester",
+    help="Media-Harvester integration diagnostics, sync, polling worker, and webhook listener.",
+    add_completion=False,
+)
+
+
+def _load_harvester_config(config_path: Path | None, fmt: str) -> MediaCronConfig:
+    try:
+        cfg = MediaCronConfig.load(config_path=config_path)
+        setup_logging(cfg.logging)
+        return cfg
+    except ValueError as e:
+        msg = f"Configuration Error: {e}"
+        if fmt.lower() == "json":
+            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+        else:
+            typer.echo(msg, err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from None
+
+
+@harvester_app.command("test")
+def harvester_test(
+    instance: str | None = typer.Option(
+        None, "--instance", help="Specific Harvester instance ID to test"
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to YAML configuration file"
+    ),
+    format: str = typer.Option("text", "--format", "-f", help="Output format: text or json"),
+) -> None:
+    """Validates handshake connectivity, protocol v1 compatibility, auth, and mount safety."""
+    from media_cron.harvester.coordinator import HarvesterCoordinator
+
+    cfg = _load_harvester_config(config, format)
+    if not cfg.harvester.instances:
+        msg = "No Media-Harvester instances configured."
+        if format.lower() == "json":
+            typer.echo(json.dumps({"ok": False, "exit_code": EXIT_CONFIG_ERROR, "error": msg}))
+        else:
+            typer.echo(f"Configuration Error: {msg}", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+    if instance and cfg.harvester.get_instance(instance) is None:
+        msg = f"Harvester instance '{instance}' not found in configuration."
+        if format.lower() == "json":
+            typer.echo(json.dumps({"ok": False, "exit_code": EXIT_CONFIG_ERROR, "error": msg}))
+        else:
+            typer.echo(f"Configuration Error: {msg}", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+    coord = HarvesterCoordinator(config=cfg)
+    result = coord.test_instances(instance_id=instance)
+
+    if result["ok"]:
+        exit_code = EXIT_SUCCESS
+    elif result.get("protocol_error"):
+        exit_code = EXIT_CONFIG_ERROR
+    else:
+        exit_code = EXIT_FATAL_ERROR
+
+    result["exit_code"] = exit_code
+    if format.lower() == "json":
+        typer.echo(json.dumps(result, indent=2))
+    else:
+        lines = [
+            "=== Media-Harvester Connectivity Test ===",
+            f"Worker ID: {result['worker_id']}",
+            f"Overall:   {'OK' if result['ok'] else 'FAILED'}",
+        ]
+        for inst in result["instances"]:
+            status_lbl = "OK" if inst["ok"] else "FAILED"
+            lines.append(
+                f"  [{status_lbl}] {inst['instance_id']} ({inst['url']}) "
+                f"proto=v{inst.get('protocol_version')} "
+                f"enabled={inst.get('enabled_media_types')} "
+                f"delegated={inst.get('delegated_media_types')}"
+            )
+            if inst.get("error"):
+                lines.append(f"         Error: {inst['error']}")
+        typer.echo("\n".join(lines))
+
+    raise typer.Exit(code=exit_code)
+
+
+@harvester_app.command("status")
+def harvester_status(
+    instance: str | None = typer.Option(
+        None, "--instance", help="Specific Harvester instance ID to inspect"
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to YAML configuration file"
+    ),
+    format: str = typer.Option("text", "--format", "-f", help="Output format: text or json"),
+) -> None:
+    """Displays configured instances, deconfliction cache, outbox queue, and pending delegated jobs."""
+    from media_cron.harvester.coordinator import HarvesterCoordinator
+
+    cfg = _load_harvester_config(config, format)
+    coord = HarvesterCoordinator(config=cfg)
+    st = coord.get_status(instance_id=instance)
+
+    if format.lower() == "json":
+        typer.echo(json.dumps(st, indent=2))
+    else:
+        lines = [
+            "=== Media-Harvester Integration Status ===",
+            f"Enabled:         {st['enabled']}",
+            f"Worker ID:       {st['worker_id']}",
+            f"State Cache Dir: {st['cache_dir']}",
+            f"Outbox Pending:  {st['outbox']['pending_count']}",
+            "Instances:",
+        ]
+        for inst in st["instances"]:
+            reach = "ONLINE" if inst["reachable"] else "OFFLINE"
+            lines.append(
+                f"  - {inst['id']} ({inst['url']}) [{reach}] pending_jobs={inst['pending_jobs']}"
+            )
+            if inst.get("error"):
+                lines.append(f"    Error: {inst['error']}")
+        typer.echo("\n".join(lines))
+    raise typer.Exit(code=EXIT_SUCCESS)
+
+
+@harvester_app.command("sync")
+def harvester_sync(
+    instance: str | None = typer.Option(
+        None, "--instance", help="Limit sync to a specific Harvester instance ID"
+    ),
+    media_type: str | None = typer.Option(
+        None, "--media-type", help="Filter delegated jobs to a specific media domain"
+    ),
+    max_jobs: int | None = typer.Option(
+        None, "--max-jobs", help="Maximum delegated jobs to claim per instance"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", "-n", help="Preview pending jobs read-only without acquiring leases"
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to YAML configuration file"
+    ),
+    format: str = typer.Option("text", "--format", "-f", help="Output format: text or json"),
+) -> None:
+    """One-shot CronJob-friendly cycle: drain outbox, refresh deconfliction, claim & execute delegated jobs."""
+    from datetime import UTC, datetime
+
+    from media_cron.harvester.coordinator import HarvesterCoordinator
+    from media_cron.harvester.models import HarvesterProtocolMismatchError
+    from media_cron.lock import LockContentionError, StagingLock
+
+    cfg = _load_harvester_config(config, format)
+    if not cfg.harvester.enabled or not cfg.harvester.instances:
+        msg = "Media-Harvester integration is not enabled or configured."
+        if format.lower() == "json":
+            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+        else:
+            typer.echo(f"Configuration Error: {msg}", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+    started_at = datetime.now(UTC)
+    coord = HarvesterCoordinator(config=cfg)
+    try:
+        if dry_run:
+            h_summary, h_errors, preview = coord.sync(
+                instance_id=instance,
+                media_type=media_type,
+                max_jobs=max_jobs,
+                dry_run=True,
+            )
+        else:
+            with StagingLock(cfg.paths.staging_dir):
+                h_summary, h_errors, preview = coord.sync(
+                    instance_id=instance,
+                    media_type=media_type,
+                    max_jobs=max_jobs,
+                    dry_run=False,
+                )
+    except HarvesterProtocolMismatchError as e:
+        msg = str(e)
+        if format.lower() == "json":
+            typer.echo(json.dumps({"exit_code": EXIT_CONFIG_ERROR, "errors": [msg]}))
+        else:
+            typer.echo(f"Protocol Error: {msg}", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from None
+    except LockContentionError as e:
+        msg = str(e)
+        if format.lower() == "json":
+            typer.echo(json.dumps({"exit_code": EXIT_PARTIAL_OR_LOCKED, "errors": [msg]}))
+        else:
+            typer.echo(f"Lock Error: {msg}", err=True)
+        raise typer.Exit(code=EXIT_PARTIAL_OR_LOCKED) from None
+
+    exit_code = (
+        EXIT_SUCCESS
+        if not h_errors and h_summary.instances_unreachable == 0 and h_summary.jobs_failed == 0
+        else EXIT_PARTIAL_OR_LOCKED
+    )
+    summary = BatchSummary(
+        started_at=started_at,
+        completed_at=datetime.now(UTC),
+        processed_count=h_summary.jobs_completed,
+        error_count=len(h_errors),
+        errors=h_errors,
+        dry_run=dry_run,
+        exit_code=exit_code,
+        recovery_summary=coord.verifier.summary,
+        transfer_summary=coord.transfer_executor.get_summary(),
+        harvester_summary=h_summary,
+    )
+
+    if format.lower() == "json":
+        payload = summary.to_dict()
+        if dry_run:
+            payload["preview_jobs"] = preview
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(render_text_summary(summary))
+        if dry_run and preview:
+            typer.echo(f"Previewed {len(preview)} pending delegated job(s).")
+
+    raise typer.Exit(code=exit_code)
+
+
+@harvester_app.command("worker")
+def harvester_worker(
+    poll_interval: int | None = typer.Option(
+        None, "--poll-interval", help="Polling interval in seconds"
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to YAML configuration file"
+    ),
+) -> None:
+    """Continuous pull-only Media-Harvester polling worker (handles SIGTERM/SIGINT gracefully)."""
+    from media_cron.harvester.coordinator import HarvesterCoordinator
+    from media_cron.harvester.listener import run_polling_worker
+    from media_cron.lock import LockContentionError, StagingLock
+
+    cfg = _load_harvester_config(config, "text")
+    if not cfg.harvester.enabled or not cfg.harvester.instances:
+        typer.echo("Configuration Error: Media-Harvester integration is not enabled.", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+    interval = (
+        poll_interval if poll_interval is not None else cfg.harvester.listener.poll_interval_seconds
+    )
+
+    def _poll() -> None:
+        coord = HarvesterCoordinator(config=cfg)
+        try:
+            with StagingLock(cfg.paths.staging_dir):
+                coord.sync(dry_run=False, mode_label="worker")
+        except LockContentionError:
+            logging.getLogger("media_cron.harvester").info(
+                "Staging lock busy during worker poll; will retry next cycle"
+            )
+
+    run_polling_worker(poll_callback=_poll, poll_interval_seconds=interval)
+    raise typer.Exit(code=EXIT_SUCCESS)
+
+
+@harvester_app.command("listen")
+def harvester_listen(
+    host: str | None = typer.Option(None, "--host", help="Bind address (default: 127.0.0.1)"),
+    port: int | None = typer.Option(None, "--port", help="Bind port (default: 8990)"),
+    poll_interval: int | None = typer.Option(
+        None, "--poll-interval", help="Safety-net polling interval in seconds"
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to YAML configuration file"
+    ),
+) -> None:
+    """Starts the authenticated stdlib webhook listener for Media-Harvester push wake-ups."""
+    from media_cron.harvester.coordinator import HarvesterCoordinator
+    from media_cron.harvester.listener import HarvesterWebhookServer
+    from media_cron.harvester.models import HarvesterConfigError
+    from media_cron.lock import LockContentionError, StagingLock
+
+    cfg = _load_harvester_config(config, "text")
+    if not cfg.harvester.enabled or not cfg.harvester.instances:
+        typer.echo("Configuration Error: Media-Harvester integration is not enabled.", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR)
+
+    if host is not None:
+        cfg.harvester.listener.host = host
+    if port is not None:
+        cfg.harvester.listener.port = port
+    if poll_interval is not None:
+        cfg.harvester.listener.poll_interval_seconds = poll_interval
+
+    def _drain(target_inst: str | None) -> None:
+        coord = HarvesterCoordinator(config=cfg)
+        try:
+            with StagingLock(cfg.paths.staging_dir):
+                coord.sync(instance_id=target_inst, dry_run=False, mode_label="listener")
+        except LockContentionError:
+            logging.getLogger("media_cron.harvester").info(
+                "Staging lock held during webhook drain; skipping overlapping run"
+            )
+
+    try:
+        server = HarvesterWebhookServer(
+            config=cfg.harvester.listener,
+            worker_id=cfg.harvester.worker_id,
+            drain_callback=_drain,
+        )
+    except HarvesterConfigError as e:
+        typer.echo(f"Configuration Error: {e}", err=True)
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from None
+
+    server.serve_forever()
+    raise typer.Exit(code=EXIT_SUCCESS)
+
+
+app.add_typer(harvester_app, name="harvester")
 
 
 def main() -> None:

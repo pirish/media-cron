@@ -182,6 +182,36 @@ class ReviewManager(ReviewManagerProtocol):
 
         return manifest
 
+    def _sync_harvester_review_status(
+        self,
+        manifest: ReviewManifest,
+        action: ReviewAction,
+        config: MediaCronConfig,
+        dry_run: bool,
+    ) -> None:
+        if dry_run:
+            return
+        hcfg = getattr(config, "harvester", None)
+        if not hcfg or not hcfg.enabled or not hcfg.adhoc_handoff.escalate_review_items:
+            return
+        try:
+            from media_cron.harvester.coordinator import HarvesterCoordinator
+            from media_cron.harvester.handoff import AdhocHandoffManager
+
+            coord = HarvesterCoordinator(config=config)
+            handoff = AdhocHandoffManager(
+                config=config,
+                clients=coord.clients,
+                translators=coord.translators,
+                handshakes=coord.handshakes,
+                outbox=coord.outbox,
+            )
+            handoff.sync_review_status(manifest, action)
+        except Exception as err:
+            logger.warning(
+                "Failed to sync Harvester review status for '%s': %s", manifest.item_id, err
+            )
+
     def resolve_item(
         self,
         item_id: str,
@@ -204,6 +234,7 @@ class ReviewManager(ReviewManagerProtocol):
                 manifest.user_annotation = annotation
             if not dry_run:
                 shutil.rmtree(item_dir, ignore_errors=True)
+            self._sync_harvester_review_status(manifest, action, config, dry_run)
             return manifest
 
         if action == ReviewAction.REINGEST:
@@ -301,6 +332,7 @@ class ReviewManager(ReviewManagerProtocol):
                                 e,
                             )
 
+            self._sync_harvester_review_status(manifest, action, config, dry_run)
             return manifest
 
         raise ValueError(f"Unsupported review action: {action}")

@@ -54,6 +54,15 @@ declarative via environment variables and structured configuration files (YAML/J
 state, including logs, processed history caches, and lockfiles, MUST be isolated to dedicated
 directories suitable for volume mounts.
 
+### VI.  Documentation required
+
+Documentation is just as important, if not more so, than tests.
+
+- Documtation should be added or updated for each new feature or development
+
+**Rationale**: An application isn't useful if the user does not know how to use it.  The more complex the application, the more important the documentation.
+
+
 ## Technical Stack & Integration Standards
 
 - **Language & Runtime**: Python 3.11+ using modern type annotations, structured project

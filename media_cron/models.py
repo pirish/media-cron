@@ -141,6 +141,7 @@ class BatchSummary:
     routing_summary: dict[str, Any] = field(default_factory=dict)
     recovery_summary: RecoverySummary | None = None
     transfer_summary: TransferSummary | None = None
+    harvester_summary: Any = None
 
     def to_dict(self) -> dict:
         data = {
@@ -176,6 +177,12 @@ class BatchSummary:
             data["recovery"] = self.recovery_summary.to_dict()
         if self.transfer_summary is not None:
             data["transfer_summary"] = self.transfer_summary.to_dict()
+        if self.harvester_summary is not None:
+            data["harvester_summary"] = (
+                self.harvester_summary.to_dict()
+                if hasattr(self.harvester_summary, "to_dict")
+                else self.harvester_summary
+            )
         if self.torrent_summary is not None:
             data["torrent_summary"] = self.torrent_summary
         if self.audiobook_summary is not None:

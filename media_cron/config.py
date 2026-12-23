@@ -4,6 +4,18 @@ from pathlib import Path
 
 import yaml
 
+from media_cron.harvester.models import (
+    AdhocHandoffMode,
+    HarvesterAdhocConfig,
+    HarvesterConfigError,
+    HarvesterDeconflictionConfig,
+    HarvesterInstanceConfig,
+    HarvesterIntegrationConfig,
+    HarvesterListenerConfig,
+    HarvesterOutboxConfig,
+    PathPrefixMapping,
+    expand_env_placeholders,
+)
 from media_cron.logging.models import (
     LogDestination,
     LogFormat,
@@ -52,6 +64,7 @@ class PathsConfig:
     destination_dir: Path | None = None
     seed_dir: Path | None = None
     review_dir: Path | None = None
+    cache_dir: Path = field(default_factory=lambda: Path.home() / ".media-cron" / "cache")
 
 
 @dataclass
@@ -360,6 +373,7 @@ class MediaCronConfig:
     review: ReviewConfig = field(default_factory=ReviewConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     transfer: TransferConfig = field(default_factory=TransferConfig)
+    harvester: HarvesterIntegrationConfig = field(default_factory=HarvesterIntegrationConfig)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> "MediaCronConfig":
@@ -398,6 +412,8 @@ class MediaCronConfig:
                     cfg.paths.seed_dir = Path(p["seed_dir"])
                 if "review_dir" in p and p["review_dir"]:
                     cfg.paths.review_dir = Path(p["review_dir"])
+                if "cache_dir" in p and p["cache_dir"]:
+                    cfg.paths.cache_dir = Path(p["cache_dir"])
 
             if "review" in data and isinstance(data["review"], dict):
                 r = data["review"]
@@ -720,6 +736,132 @@ class MediaCronConfig:
                     elif norm_key in ("audiobook", "audiobooks"):
                         cfg.audiobook.route = parsed_rt
 
+            if "harvester" in data and isinstance(data["harvester"], dict):
+                h_data = data["harvester"]
+                h_enabled = bool(h_data.get("enabled", False))
+                has_shorthand = bool(h_data.get("url") or h_data.get("api_key"))
+                has_instances = "instances" in h_data and h_data["instances"] is not None
+                if has_shorthand and has_instances:
+                    raise HarvesterConfigError(
+                        "harvester configuration cannot specify both top-level url/api_key "
+                        "and 'instances' list simultaneously."
+                    )
+
+                def _parse_pms(raw_list: list | None) -> list[PathPrefixMapping]:
+                    return [
+                        PathPrefixMapping(
+                            harvester_prefix=item["harvester_prefix"],
+                            local_prefix=item["local_prefix"],
+                        )
+                        for item in (raw_list or [])
+                        if isinstance(item, dict)
+                    ]
+
+                instances: list[HarvesterInstanceConfig] = []
+                default_timeout = float(h_data.get("timeout_seconds", 30.0))
+                default_retries = int(h_data.get("max_retries", 3))
+                default_tls = bool(h_data.get("verify_tls", True))
+                default_pms = _parse_pms(h_data.get("path_mappings"))
+
+                if has_instances:
+                    for idx, raw_inst in enumerate(h_data.get("instances") or []):
+                        if not isinstance(raw_inst, dict):
+                            continue
+                        inst_id = str(raw_inst.get("id") or f"instance-{idx + 1}")
+                        raw_key = raw_inst.get("api_key", "")
+                        resolved_key = expand_env_placeholders(
+                            str(raw_key) if raw_key is not None else "",
+                            f"harvester.instances[{inst_id}].api_key",
+                            strict=h_enabled,
+                        )
+                        instances.append(
+                            HarvesterInstanceConfig(
+                                id=inst_id,
+                                url=str(raw_inst.get("url", "")),
+                                api_key=resolved_key,
+                                media_types=list(raw_inst.get("media_types") or []),
+                                timeout_seconds=float(
+                                    raw_inst.get("timeout_seconds", default_timeout)
+                                ),
+                                max_retries=int(raw_inst.get("max_retries", default_retries)),
+                                verify_tls=bool(raw_inst.get("verify_tls", default_tls)),
+                                path_mappings=_parse_pms(raw_inst.get("path_mappings"))
+                                or list(default_pms),
+                            )
+                        )
+                elif has_shorthand:
+                    raw_key = h_data.get("api_key", "")
+                    resolved_key = expand_env_placeholders(
+                        str(raw_key) if raw_key is not None else "",
+                        "harvester.api_key",
+                        strict=h_enabled,
+                    )
+                    instances.append(
+                        HarvesterInstanceConfig(
+                            id="default",
+                            url=str(h_data.get("url", "")),
+                            api_key=resolved_key,
+                            media_types=list(h_data.get("media_types") or []),
+                            timeout_seconds=default_timeout,
+                            max_retries=default_retries,
+                            verify_tls=default_tls,
+                            path_mappings=default_pms,
+                        )
+                    )
+
+                deconf_data = h_data.get("deconfliction") or {}
+                deconfliction = HarvesterDeconflictionConfig(
+                    enabled=bool(deconf_data.get("enabled", True)),
+                    cache_ttl_seconds=int(deconf_data.get("cache_ttl_seconds", 3600)),
+                    fail_closed=bool(deconf_data.get("fail_closed", True)),
+                )
+
+                adhoc_data = h_data.get("adhoc_handoff") or {}
+                per_media_raw = adhoc_data.get("per_media_mode") or {}
+                adhoc_handoff = HarvesterAdhocConfig(
+                    mode=AdhocHandoffMode.from_str(adhoc_data.get("mode", "disabled")),
+                    per_media_mode={
+                        str(k).lower(): AdhocHandoffMode.from_str(v)
+                        for k, v in per_media_raw.items()
+                    },
+                    handoff_dir=(
+                        Path(adhoc_data["handoff_dir"]) if adhoc_data.get("handoff_dir") else None
+                    ),
+                    escalate_review_items=bool(adhoc_data.get("escalate_review_items", True)),
+                )
+
+                outbox_data = h_data.get("outbox") or {}
+                outbox = HarvesterOutboxConfig(
+                    max_age_hours=int(outbox_data.get("max_age_hours", 168)),
+                )
+
+                listen_data = h_data.get("listener") or {}
+                raw_wh_secret = listen_data.get("webhook_secret", "")
+                resolved_wh_secret = expand_env_placeholders(
+                    str(raw_wh_secret) if raw_wh_secret is not None else "",
+                    "harvester.listener.webhook_secret",
+                    strict=bool(raw_wh_secret and h_enabled),
+                )
+                listener = HarvesterListenerConfig(
+                    host=str(listen_data.get("host", "127.0.0.1")),
+                    port=int(listen_data.get("port", 8990)),
+                    webhook_secret=resolved_wh_secret,
+                    replay_window_seconds=int(listen_data.get("replay_window_seconds", 300)),
+                    poll_interval_seconds=int(listen_data.get("poll_interval_seconds", 300)),
+                )
+
+                cfg.harvester = HarvesterIntegrationConfig(
+                    enabled=h_enabled,
+                    worker_id=str(h_data.get("worker_id") or cfg.harvester.worker_id),
+                    max_jobs_per_run=int(h_data.get("max_jobs_per_run", 10)),
+                    lease_seconds=int(h_data.get("lease_seconds", 900)),
+                    instances=instances,
+                    deconfliction=deconfliction,
+                    adhoc_handoff=adhoc_handoff,
+                    outbox=outbox,
+                    listener=listener,
+                )
+
         # 3. Apply Environment Overrides
         env_source = os.getenv("MEDIA_CRON_SOURCE_DIR")
         if env_source:
@@ -740,6 +882,10 @@ class MediaCronConfig:
         env_review = os.getenv("MEDIA_CRON_PATHS_REVIEW_DIR") or os.getenv("MEDIA_CRON_REVIEW_DIR")
         if env_review:
             cfg.paths.review_dir = Path(env_review)
+
+        env_cache_dir = os.getenv("MEDIA_CRON_CACHE_DIR")
+        if env_cache_dir:
+            cfg.paths.cache_dir = Path(env_cache_dir)
 
         env_review_enabled = os.getenv("MEDIA_CRON_REVIEW_ENABLED")
         if env_review_enabled is not None:
@@ -1072,5 +1218,72 @@ class MediaCronConfig:
                 fallback_enabled=fallback,
                 timeout_seconds=timeout,
             )
+
+        # Media-Harvester environment overrides
+        env_h_enabled = os.getenv("MEDIA_CRON_HARVESTER_ENABLED")
+        env_h_url = os.getenv("MEDIA_CRON_HARVESTER_URL")
+        env_h_key = os.getenv("MEDIA_CRON_HARVESTER_API_KEY")
+        env_h_worker = os.getenv("MEDIA_CRON_HARVESTER_WORKER_ID")
+        env_h_timeout = os.getenv("MEDIA_CRON_HARVESTER_TIMEOUT_SECONDS")
+        env_h_max_jobs = os.getenv("MEDIA_CRON_HARVESTER_MAX_JOBS")
+        env_h_adhoc = os.getenv("MEDIA_CRON_HARVESTER_ADHOC_MODE")
+        env_h_handoff_dir = os.getenv("MEDIA_CRON_HARVESTER_HANDOFF_DIR")
+        env_h_fail_closed = os.getenv("MEDIA_CRON_HARVESTER_FAIL_CLOSED")
+        env_h_lhost = os.getenv("MEDIA_CRON_HARVESTER_LISTEN_HOST")
+        env_h_lport = os.getenv("MEDIA_CRON_HARVESTER_LISTEN_PORT")
+        env_h_wh_secret = os.getenv("MEDIA_CRON_HARVESTER_WEBHOOK_SECRET")
+        env_h_poll = os.getenv("MEDIA_CRON_HARVESTER_POLL_INTERVAL")
+
+        if env_h_worker:
+            cfg.harvester.worker_id = env_h_worker
+        if env_h_max_jobs is not None:
+            cfg.harvester.max_jobs_per_run = int(env_h_max_jobs)
+        if env_h_adhoc:
+            cfg.harvester.adhoc_handoff.mode = AdhocHandoffMode.from_str(env_h_adhoc)
+        if env_h_handoff_dir:
+            cfg.harvester.adhoc_handoff.handoff_dir = Path(env_h_handoff_dir)
+        if env_h_fail_closed is not None:
+            cfg.harvester.deconfliction.fail_closed = env_h_fail_closed.lower() in (
+                "true",
+                "1",
+                "yes",
+            )
+        if env_h_lhost:
+            cfg.harvester.listener.host = env_h_lhost
+        if env_h_lport is not None:
+            cfg.harvester.listener.port = int(env_h_lport)
+            if not (1 <= cfg.harvester.listener.port <= 65535):
+                raise HarvesterConfigError(
+                    f"MEDIA_CRON_HARVESTER_LISTEN_PORT must be in 1..65535, got {cfg.harvester.listener.port}."
+                )
+        if env_h_wh_secret is not None:
+            cfg.harvester.listener.webhook_secret = env_h_wh_secret
+        if env_h_poll is not None:
+            cfg.harvester.listener.poll_interval_seconds = int(env_h_poll)
+
+        if env_h_url or env_h_key or env_h_timeout is not None:
+            if not cfg.harvester.instances:
+                cfg.harvester.instances.append(
+                    HarvesterInstanceConfig(
+                        id="default",
+                        url=(env_h_url or "").rstrip("/"),
+                        api_key=env_h_key or "",
+                        timeout_seconds=float(env_h_timeout) if env_h_timeout is not None else 30.0,
+                    )
+                )
+            else:
+                if env_h_url:
+                    cfg.harvester.instances[0].url = env_h_url.strip().rstrip("/")
+                if env_h_key:
+                    cfg.harvester.instances[0].api_key = env_h_key
+                if env_h_timeout is not None:
+                    for inst in cfg.harvester.instances:
+                        inst.timeout_seconds = float(env_h_timeout)
+
+        if env_h_enabled is not None:
+            cfg.harvester.enabled = env_h_enabled.lower() in ("true", "1", "yes")
+
+        if cfg.harvester.enabled:
+            cfg.harvester.validate_enabled()
 
         return cfg

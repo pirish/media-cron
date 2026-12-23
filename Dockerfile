@@ -19,6 +19,7 @@ LABEL org.opencontainers.image.title="media-cron" \
 
 ENV PYTHONUNBUFFERED=1 \
     MEDIA_CRON_CONFIG=/config/config.yaml \
+    MEDIA_CRON_CACHE_DIR=/cache \
     PATH="/home/appuser/.local/bin:$PATH"
 
 # Create dedicated non-root user and directories for mount targets

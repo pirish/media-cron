@@ -6,6 +6,12 @@
 
 **Media-Cron** is a modular, library-first Python CLI tool designed to automate post-download cleanup, media sanitization, container integrity verification, per-media routing, and automated library organization across video, audio, and literature.
 
+> **Full Documentation:**
+> - [Documentation Hub](docs/README.md) — Architecture overview and guide index
+> - [Configuration Reference](docs/configuration.md) — Complete YAML schema, defaults, precedence rules, and environment variables
+> - [Workflows & Architecture Patterns](docs/workflows.md) — Direct organization, qBittorrent seeding, multi-domain routing, Sonarr/Radarr/Beets spooling, book curation, review triage, and transfer tuning
+> - [Operations, Deployment & Runbooks](docs/operations.md) — CLI & exit codes, Cron/systemd/Docker/Helm deployments, storage topology, fast failure recovery, observability, and troubleshooting
+
 ---
 
 ## Key Features
@@ -25,6 +31,7 @@
 - **Container Integrity Verification**: Inspects Matroska EBML, MP4 atoms, audio magic bytes, and e-book archives, preventing corrupt or truncated downloads from contaminating libraries.
 - **Fast Failure Recovery & Transfer Resumption**: Automatically checks non-empty staging and destination directories against active queue items. Employs size-first rejection and streaming SHA-256 integrity verification to resume existing matching files without re-copying, bypasses redundant destination writes while triggering post-transfer hooks (torrent seed relocation, move-mode source cleanup), and safely purges corrupted or truncated artifacts within bounded directory roots.
 - **Concurrency Protection**: Non-blocking staging lockfile (`.media-cron.lock`) protects automated cron jobs from concurrent execution conflicts.
+- **Optional Media-Harvester Integration**: Acts as a zero-dependency delegated post-download execution engine and ad-hoc feeder for single or multi-instance Media-Harvester fleets (`media-cron harvester {test,status,sync,worker,listen}`), featuring lease heartbeats, fail-closed torrent deconfliction, durable FIFO outbox replay, atomic Recycle Bin upgrade swaps, unified review escalation, and an optional HMAC-SHA256 webhook listener — while remaining 100% standalone when disabled.
 - **Dry-Run Simulation**: 100% predictive `--dry-run` simulation mode with zero filesystem writes.
 - **Dual Output Streams**: Clean human-readable text logs or structured JSON for automated script integration.
 
@@ -112,9 +119,9 @@ media-cron review
 # Scriptable triage subcommands
 media-cron review list
 media-cron review show <review-id>
-media-cron review resolve <review-id> --action organize
-media-cron review resolve <review-id> --action discard
-media-cron review purge --days 30
+media-cron review resolve <review-id> --category movie --title "Solaris" --year 1972 --action organize
+media-cron review discard <review-id> --force
+media-cron review purge --older-than 30 --force
 ```
 
 ---
