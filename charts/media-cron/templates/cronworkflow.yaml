@@ -1,0 +1,155 @@
+{{- if eq .Values.workloadType "CronWorkflow" -}}
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: {{ include "media-cron.fullname" . }}
+  labels:
+    {{- include "media-cron.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.cronworkflow.schedules }}
+  schedules:
+    {{- toYaml .Values.cronworkflow.schedules | nindent 4 }}
+  {{- else }}
+  schedule: {{ .Values.cronworkflow.schedule | quote }}
+  {{- end }}
+  {{- if .Values.cronworkflow.timezone }}
+  timezone: {{ .Values.cronworkflow.timezone | quote }}
+  {{- end }}
+  concurrencyPolicy: {{ .Values.cronworkflow.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.cronworkflow.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.cronworkflow.failedJobsHistoryLimit }}
+  {{- if not (kindIs "invalid" .Values.cronworkflow.startingDeadlineSeconds) }}
+  startingDeadlineSeconds: {{ .Values.cronworkflow.startingDeadlineSeconds }}
+  {{- end }}
+  suspend: {{ .Values.cronworkflow.suspend }}
+  workflowMetadata:
+    labels:
+      {{- include "media-cron.labels" . | nindent 6 }}
+      {{- if .Values.cronworkflow.workflowMetadata }}
+      {{- with .Values.cronworkflow.workflowMetadata.labels }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+      {{- end }}
+    {{- if .Values.cronworkflow.workflowMetadata }}
+    {{- with .Values.cronworkflow.workflowMetadata.annotations }}
+    annotations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
+  workflowSpec:
+    entrypoint: {{ .Chart.Name }}
+    serviceAccountName: {{ include "media-cron.serviceAccountName" . }}
+    {{- with .Values.imagePullSecrets }}
+    imagePullSecrets:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    securityContext:
+      {{- toYaml .Values.podSecurityContext | nindent 6 }}
+    podMetadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "media-cron.selectorLabels" . | nindent 8 }}
+    {{- if not (kindIs "invalid" .Values.cronworkflow.activeDeadlineSeconds) }}
+    activeDeadlineSeconds: {{ .Values.cronworkflow.activeDeadlineSeconds }}
+    {{- end }}
+    {{- with .Values.cronworkflow.ttlStrategy }}
+    ttlStrategy:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.cronworkflow.podGC }}
+    podGC:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if or .Values.persistence.data.enabled .Values.persistence.config.enabled .Values.persistence.cache.enabled .Values.extraVolumes }}
+    volumes:
+      {{- if .Values.persistence.data.enabled }}
+      - name: data
+        persistentVolumeClaim:
+          claimName: {{ .Values.persistence.data.existingClaim | default (printf "%s-data" (include "media-cron.fullname" .)) }}
+      {{- end }}
+      {{- if .Values.persistence.config.enabled }}
+      - name: config
+        {{- if .Values.persistence.config.existingClaim }}
+        persistentVolumeClaim:
+          claimName: {{ .Values.persistence.config.existingClaim }}
+        {{- else if .Values.persistence.config.existingConfigMap }}
+        configMap:
+          name: {{ .Values.persistence.config.existingConfigMap }}
+        {{- else }}
+        configMap:
+          name: {{ printf "%s-config" (include "media-cron.fullname" .) }}
+        {{- end }}
+      {{- end }}
+      {{- if .Values.persistence.cache.enabled }}
+      - name: cache
+        persistentVolumeClaim:
+          claimName: {{ .Values.persistence.cache.existingClaim | default (printf "%s-cache" (include "media-cron.fullname" .)) }}
+      {{- end }}
+      {{- with .Values.extraVolumes }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.affinity }}
+    affinity:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    templates:
+      - name: {{ .Chart.Name }}
+        {{- with .Values.cronworkflow.retryStrategy }}
+        retryStrategy:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        container:
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.cronworkflow.command }}
+          command:
+            {{- toYaml .Values.cronworkflow.command | nindent 12 }}
+          {{- end }}
+          {{- if .Values.cronworkflow.args }}
+          args:
+            {{- toYaml .Values.cronworkflow.args | nindent 12 }}
+          {{- end }}
+          {{- with .Values.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.envFromSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.envFromSecret }}
+          {{- end }}
+          {{- if or .Values.persistence.data.enabled .Values.persistence.config.enabled .Values.persistence.cache.enabled .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- if .Values.persistence.data.enabled }}
+            - name: data
+              mountPath: {{ .Values.persistence.data.mountPath }}
+            {{- end }}
+            {{- if .Values.persistence.config.enabled }}
+            - name: config
+              mountPath: {{ .Values.persistence.config.mountPath }}
+            {{- end }}
+            {{- if .Values.persistence.cache.enabled }}
+            - name: cache
+              mountPath: {{ .Values.persistence.cache.mountPath }}
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+{{- end }}

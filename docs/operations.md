@@ -200,10 +200,11 @@ docker run --rm \
 
 ### 4. Kubernetes Helm Chart
 
-The official OCI Helm chart (`oci://ghcr.io/pirish/charts/media-cron`, source in [`charts/media-cron/`](../charts/media-cron/)) supports two workload topologies via `workloadType`:
+The official OCI Helm chart (`oci://ghcr.io/pirish/charts/media-cron`, source in [`charts/media-cron/`](../charts/media-cron/)) supports three workload topologies via `workloadType`:
 
 1. **`CronJob` (Default & Recommended):** Runs `media-cron organize` on a schedule with `concurrencyPolicy: Forbid` (Kubernetes-level lock complement to `.media-cron.lock`).
-2. **`Deployment`:** Runs a single-replica (`strategy.type: Recreate`) pod for custom entrypoint scripts or continuous loop wrappers.
+2. **`CronWorkflow`:** Renders an Argo Workflows `argoproj.io/v1alpha1` `CronWorkflow` with configurable `schedule`/`schedules`, `timezone`, `ttlStrategy`, `podGC`, `retryStrategy`, and `workflowMetadata`.
+3. **`Deployment`:** Runs a single-replica (`strategy.type: Recreate`) pod for custom entrypoint scripts or continuous loop wrappers.
 
 #### Production `values-prod.yaml` Example
 

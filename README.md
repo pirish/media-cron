@@ -615,6 +615,12 @@ helm install media-cron oci://ghcr.io/pirish/charts/media-cron \
   --set persistence.data.existingClaim=media-storage-pvc \
   --set cronjob.schedule="0 2 * * *"
 
+# Or deploy as an Argo Workflows CronWorkflow
+helm install media-cron oci://ghcr.io/pirish/charts/media-cron \
+  --set workloadType=CronWorkflow \
+  --set persistence.data.existingClaim=media-storage-pvc \
+  --set cronworkflow.schedule="0 2 * * *"
+
 # Or deploy as a continuous background daemon
 helm install media-cron oci://ghcr.io/pirish/charts/media-cron \
   --set workloadType=Deployment

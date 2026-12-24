@@ -2,7 +2,7 @@
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
-# Workload execution mode: "CronJob" (scheduled batch) or "Deployment" (continuous daemon)
+# Workload execution mode: "CronJob" (scheduled batch), "Deployment" (continuous daemon), or "CronWorkflow" (Argo Workflows scheduled batch)
 workloadType: CronJob
 
 image:
@@ -23,6 +23,33 @@ cronjob:
   failedJobsHistoryLimit: 1
   restartPolicy: OnFailure
   startingDeadlineSeconds: 600
+  command: ["media-cron"]
+  args: ["organize"]
+
+# Configuration for workloadType == CronWorkflow (Argo Workflows)
+cronworkflow:
+  schedule: "0 2 * * *"
+  # Optional list of cron schedules (Argo Workflows v3.6+); takes precedence over schedule when non-empty
+  schedules: []
+  timezone: ""
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  startingDeadlineSeconds: 600
+  suspend: false
+  activeDeadlineSeconds: null
+  ttlStrategy: {}
+  # secondsAfterCompletion: 3600
+  # secondsAfterSuccess: 3600
+  # secondsAfterFailure: 86400
+  podGC: {}
+  # strategy: OnPodCompletion
+  retryStrategy: {}
+  # limit: 2
+  # retryPolicy: OnFailure
+  workflowMetadata:
+    labels: {}
+    annotations: {}
   command: ["media-cron"]
   args: ["organize"]
 

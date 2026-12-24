@@ -76,6 +76,9 @@ jobs:
       - name: Template Helm chart (Deployment mode)
         run: helm template test-release charts/media-cron --set workloadType=Deployment
 
+      - name: Template Helm chart (CronWorkflow mode)
+        run: helm template test-release charts/media-cron --set workloadType=CronWorkflow
+
   package-validate:
     name: Validate Python Distribution Package
     runs-on: ubuntu-latest

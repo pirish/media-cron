@@ -36,6 +36,13 @@ def test_values_yaml_structure_and_defaults():
     cronjob = values.get("cronjob", {})
     assert "schedule" in cronjob
 
+    # Argo CronWorkflow parameters
+    cronworkflow = values.get("cronworkflow", {})
+    assert "schedule" in cronworkflow
+    assert cronworkflow.get("concurrencyPolicy") == "Forbid"
+    assert cronworkflow.get("command") == ["media-cron"]
+    assert cronworkflow.get("args") == ["organize"]
+
     # Security context
     pod_sec = values.get("podSecurityContext", {})
     assert pod_sec.get("runAsUser") == 10001
@@ -55,6 +62,7 @@ def test_template_files_exist():
     required_templates = [
         "_helpers.tpl",
         "cronjob.yaml",
+        "cronworkflow.yaml",
         "deployment.yaml",
         "serviceaccount.yaml",
         "pvc.yaml",
